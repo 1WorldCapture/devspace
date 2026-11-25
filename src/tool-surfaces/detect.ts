@@ -21,9 +21,9 @@ interface HostSignature {
 const HOST_SIGNATURES: readonly HostSignature[] = [
   {
     surface: "codex",
-    clientName: /chatgpt|openai/i,
+    clientName: /chatgpt|openai|codex/i,
     redirectDomains: ["chatgpt.com", "openai.com"],
-    userAgent: /openai|chatgpt/i,
+    userAgent: /openai|chatgpt|codex/i,
   },
   {
     surface: "claude",

@@ -1,5 +1,5 @@
 import { timingSafeEqual, randomBytes, randomUUID, createHash } from "node:crypto";
-import type { Response } from "express";
+import type { Request, Response } from "express";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprotocol/sdk/server/auth/provider.js";
 import { AccessDeniedError, InvalidGrantError, InvalidRequestError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
@@ -117,22 +117,70 @@ function requestedScopesAllowed(requested: string[], supported: string[]): boole
   return requested.every((scope) => supported.includes(scope));
 }
 
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+export interface SingleUserOAuthProviderOptions {
+  allowLoopbackMcpResources?: boolean;
+}
+
+export function directLoopbackBaseUrl(req: Pick<Request, "secure" | "get">): URL | undefined {
+  if (req.secure || Boolean(req.get("x-forwarded-proto")) || Boolean(req.get("x-forwarded-host"))) {
+    return undefined;
+  }
+
+  const hostHeader = req.get("host")?.trim();
+
+  if (!hostHeader) return undefined;
+
+  const parsed = URL.parse(`http://${hostHeader}`);
+
+  if (
+    !parsed
+    || !LOOPBACK_HOSTNAMES.has(parsed.hostname)
+    || parsed.username !== ""
+    || parsed.password !== ""
+    || parsed.pathname !== "/"
+    || parsed.search !== ""
+    || parsed.hash !== ""
+  ) {
+    return undefined;
+  }
+
+  return new URL(parsed.origin);
+}
+
+export function isLoopbackMcpResourceUrl(resource: URL): boolean {
+  const normalized = resourceUrlFromServerUrl(resource);
+
+  return (
+    normalized.protocol === "http:"
+    && LOOPBACK_HOSTNAMES.has(normalized.hostname)
+    && normalized.username === ""
+    && normalized.password === ""
+    && normalized.pathname === "/mcp"
+    && normalized.search === ""
+  );
+}
+
 export class SingleUserOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
   private readonly codes = new Map<string, AuthorizationCodeRecord>();
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
   private readonly allowedResourceUrls: Set<string>;
+  private readonly allowLoopbackMcpResources: boolean;
 
   constructor(
     private readonly config: OAuthConfig,
     resourceServerUrl: URL,
     stateDir: string,
+    options: SingleUserOAuthProviderOptions = {},
   ) {
     this.resourceServerUrl = resourceUrlFromServerUrl(resourceServerUrl);
     this.allowedResourceUrls = new Set(
       config.allowedResourceUrls.map((url) => resourceUrlFromServerUrl(url).href),
     );
+    this.allowLoopbackMcpResources = options.allowLoopbackMcpResources ?? false;
     this.oauthStore = new SqliteOAuthStore(stateDir, config.refreshTokenGraceSeconds ?? 0);
     this.clientsStore = new SqliteOAuthClientsStore(this.oauthStore, config.allowedRedirectHosts);
   }
@@ -142,7 +190,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     params: AuthorizationParams,
     res: Response,
   ): Promise<void> {
-    if (!params.resource || !this.isResourceAllowed(params.resource)) {
+    if (!params.resource || !this.isRequestResourceAllowed(params.resource, res.req)) {
       throw new InvalidRequestError("Invalid or missing OAuth resource");
     }
 
@@ -241,7 +289,12 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
 
     const recordedResource = record.resource ? new URL(record.resource) : undefined;
 
-    if (!recordedResource || !this.isResourceAllowed(recordedResource)) {
+    const recordedAllowed = recordedResource !== undefined && (
+      this.isResourceAllowed(recordedResource)
+      || (this.allowLoopbackMcpResources && isLoopbackMcpResourceUrl(recordedResource))
+    );
+
+    if (!recordedResource || !recordedAllowed) {
       throw new InvalidGrantError("Invalid resource");
     }
 
@@ -294,6 +347,18 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       requestedResource: resource,
       configuredResource: this.resourceServerUrl,
     }) || this.allowedResourceUrls.has(resourceUrlFromServerUrl(resource).href);
+  }
+
+  isRequestResourceAllowed(resource: URL, req: Pick<Request, "secure" | "get">): boolean {
+    if (this.isResourceAllowed(resource)) return true;
+
+    if (!this.allowLoopbackMcpResources) return false;
+
+    const loopbackBaseUrl = directLoopbackBaseUrl(req);
+
+    if (!loopbackBaseUrl) return false;
+
+    return sameResource(resource, new URL("/mcp", loopbackBaseUrl));
   }
 
   private validCodeRecord(

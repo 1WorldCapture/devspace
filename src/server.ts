@@ -19,7 +19,7 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import express from "express";
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import * as z from "zod/v4";
 import { CodeModeRegistry } from "./code-mode-registry.js";
 import { CodeModeExecutions, MAX_CODE_MODE_YIELD_MS, type ExecutionSnapshot } from "./code-mode-executions.js";
@@ -41,7 +41,7 @@ import {
   requestPath,
 } from "./logger.js";
 import { readFileTool } from "./pi-tools.js";
-import { SingleUserOAuthProvider } from "./oauth-provider.js";
+import { directLoopbackBaseUrl, SingleUserOAuthProvider } from "./oauth-provider.js";
 import { isLocalAccessRequest, LOCAL_ACCESS_CLIENT_ID, localAccessToken } from "./local-access.js";
 import {
   compileMcpRegistrationSurface,
@@ -228,6 +228,30 @@ const workspaceLocalAgentProviderOutputSchema = z.object({
 const workspaceAvailableAgentsFileOutputSchema = z.object({
   path: z.string(),
 });
+
+function sendLoopbackOAuthMetadata(req: Request, res: Response, body: JsonObject): void {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+
+  if (req.method === "OPTIONS") {
+    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, mcp-protocol-version");
+    res.sendStatus(204);
+
+    return;
+  }
+
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.setHeader("Allow", "GET, OPTIONS");
+    res.status(405).json({
+      error: "method_not_allowed",
+      error_description: `The method ${req.method} is not allowed for this endpoint`,
+    });
+
+    return;
+  }
+
+  res.status(200).json(body);
+}
 
 function sendJsonRpcError(
   res: Response,
@@ -1084,7 +1108,9 @@ export function createServer(
 
   const allowedHosts = config.allowedHosts.includes("*")
     ? undefined
-    : Array.from(new Set([config.host, ...config.allowedHosts]));
+    : Array.from(new Set(
+      [config.host, ...config.allowedHosts].flatMap((host) => (host === "::1" ? ["::1", "[::1]"] : [host])),
+    ));
 
   const app = createMcpExpressApp({
     host: config.host,
@@ -1093,13 +1119,33 @@ export function createServer(
 
   const mcpUrl = new URL("/mcp", config.publicBaseUrl);
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
-  const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir);
 
-  const bearerAuth = requireBearerAuth({
-    verifier: oauthProvider,
-    requiredScopes: [config.oauth.scopes[0] ?? "devspace"],
-    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
-  });
+  const oauthProvider = new SingleUserOAuthProvider(
+    config.oauth,
+    mcpUrl,
+    config.stateDir,
+    { allowLoopbackMcpResources: true },
+  );
+
+  const requiredScopes = [config.oauth.scopes[0] ?? "devspace"];
+  const bearerAuthByMetadataUrl = new Map<string, ReturnType<typeof requireBearerAuth>>();
+
+  const getBearerAuth = (metadataUrl: string) => {
+    let handler = bearerAuthByMetadataUrl.get(metadataUrl);
+
+    if (!handler) {
+      handler = requireBearerAuth({
+        verifier: oauthProvider,
+        requiredScopes,
+        resourceMetadataUrl: metadataUrl,
+      });
+      bearerAuthByMetadataUrl.set(metadataUrl, handler);
+    }
+
+    return handler;
+  };
+
+  getBearerAuth(getOAuthProtectedResourceMetadataUrl(resourceServerUrl));
 
   const localToken = localAccessToken(config.oauth.ownerToken);
 
@@ -1265,6 +1311,49 @@ export function createServer(
     next();
   });
 
+  app.all("/.well-known/oauth-protected-resource/mcp", (req: Request, res: Response, next: NextFunction) => {
+    const loopbackBaseUrl = directLoopbackBaseUrl(req);
+
+    if (!loopbackBaseUrl) {
+      next();
+
+      return;
+    }
+
+    const loopbackResourceUrl = resourceUrlFromServerUrl(new URL("/mcp", loopbackBaseUrl));
+
+    sendLoopbackOAuthMetadata(req, res, {
+      resource: loopbackResourceUrl.href,
+      authorization_servers: [loopbackBaseUrl.href],
+      scopes_supported: config.oauth.scopes,
+      resource_name: "DevSpace",
+    });
+  });
+
+  app.all("/.well-known/oauth-authorization-server", (req: Request, res: Response, next: NextFunction) => {
+    const loopbackBaseUrl = directLoopbackBaseUrl(req);
+
+    if (!loopbackBaseUrl) {
+      next();
+
+      return;
+    }
+
+    sendLoopbackOAuthMetadata(req, res, {
+      issuer: loopbackBaseUrl.href,
+      authorization_endpoint: new URL("/authorize", loopbackBaseUrl).href,
+      response_types_supported: ["code"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint: new URL("/token", loopbackBaseUrl).href,
+      token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      scopes_supported: config.oauth.scopes,
+      revocation_endpoint: new URL("/revoke", loopbackBaseUrl).href,
+      revocation_endpoint_auth_methods_supported: ["client_secret_post"],
+      registration_endpoint: new URL("/register", loopbackBaseUrl).href,
+    });
+  });
+
   app.use(
     mcpAuthRouter({
       provider: oauthProvider,
@@ -1315,6 +1404,14 @@ export function createServer(
         resource: resourceServerUrl,
       };
     } else {
+      const loopbackBaseUrl = directLoopbackBaseUrl(req);
+
+      const targetResourceUrl = loopbackBaseUrl
+        ? resourceUrlFromServerUrl(new URL("/mcp", loopbackBaseUrl))
+        : resourceServerUrl;
+
+      const bearerAuth = getBearerAuth(getOAuthProtectedResourceMetadataUrl(targetResourceUrl));
+
       await new Promise<void>((resolve, reject) => {
         res.once("finish", resolve);
         res.once("close", resolve);
@@ -1328,7 +1425,7 @@ export function createServer(
       if (res.headersSent || res.destroyed) return;
     }
 
-    if (!req.auth?.resource || !oauthProvider.isResourceAllowed(req.auth.resource)) {
+    if (!req.auth?.resource || !oauthProvider.isRequestResourceAllowed(req.auth.resource, req)) {
       logEvent(config.logging, "warn", "auth_denied", {
         requestId,
         method: req.method,

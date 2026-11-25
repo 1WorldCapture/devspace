@@ -2,11 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { detectToolSurface } from "./detect.js";
 
-test("a ChatGPT OAuth client selects the codex surface", () => {
+test("a ChatGPT or Codex OAuth client selects the codex surface", () => {
   assert.equal(
     detectToolSurface({
       clientName: "ChatGPT",
       redirectUris: ["https://chatgpt.com/connector/oauth/abc"],
+    }),
+    "codex",
+  );
+  assert.equal(
+    detectToolSurface({
+      clientName: "Codex",
+      redirectUris: ["http://127.0.0.1:4321/callback"],
     }),
     "codex",
   );
@@ -56,6 +63,7 @@ test("the OAuth client outranks the User-Agent", () => {
 
 test("the User-Agent decides when the client is unrecognised", () => {
   assert.equal(detectToolSurface({ clientName: "Acme", userAgent: "openai-mcp/1.0.0" }), "codex");
+  assert.equal(detectToolSurface({ userAgent: "codex-mcp-client/0.171.0" }), "codex");
   assert.equal(detectToolSurface({ userAgent: "Claude-User/1.0" }), "claude");
 });
 
